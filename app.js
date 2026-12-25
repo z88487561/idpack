@@ -467,7 +467,7 @@ async function openEditor(img) {
   setStatus('載入影像…'); await tick();
   try { ED.canvas = await fileToCanvas(img.file); } catch (e) { setStatus(''); return alert('無法載入原圖'); }
   setStatus('');
-  ED.img = img; ED.sel = 0;
+  ED.img = img; ED.sel = 0; ED.drag = null; ED.fallback = img.fallback; // 偵測失敗的整頁預設框，拖拉時直接取代
   ED.quads = img.quads.map(q => ({ pts: q.pts.map(p => ({ ...p })), on: q.on, rot: q.rot, type: q.type }));
   $('#edtitle').textContent = '調整框選：' + img.name;
   $('#editor').hidden = false; fitEditor(); drawEditor();
@@ -499,16 +499,36 @@ edc.addEventListener('pointerdown', e => {
   if (best) { ED.sel = best.qi; ED.drag = best; edc.setPointerCapture(e.pointerId); }
   else {
     const q = ED.quads.findIndex(q => inPoly({ x: p.x / ED.scale, y: p.y / ED.scale }, orderPts(q.pts)));
-    if (q >= 0) ED.sel = q;
+    if (q >= 0 && !ED.fallback) ED.sel = q;
+    else if (e.isPrimary && e.button === 0) { ED.drag = { from: p, qi: -1 }; edc.setPointerCapture(e.pointerId); }
   }
   drawEditor();
 });
 edc.addEventListener('pointermove', e => {
   if (!ED.drag) return;
-  const p = edPos(e), pt = ED.quads[ED.drag.qi].pts[ED.drag.pi];
+  const p = edPos(e);
+  if (ED.drag.from) return dragNew(p);
+  const pt = ED.quads[ED.drag.qi].pts[ED.drag.pi];
   pt.x = clamp(p.x / ED.scale, 0, ED.canvas.width); pt.y = clamp(p.y / ED.scale, 0, ED.canvas.height); drawEditor();
 });
-['pointerup', 'pointercancel'].forEach(t => edc.addEventListener(t, () => { ED.drag = null; }));
+function dragNew(p) {
+  const d = ED.drag, a = d.from;
+  if (d.qi < 0 && Math.hypot(p.x - a.x, p.y - a.y) < 10) return; // 只是點一下
+  const cx = v => clamp(v / ED.scale, 0, ED.canvas.width), cy = v => clamp(v / ED.scale, 0, ED.canvas.height);
+  const x0 = cx(Math.min(a.x, p.x)), x1 = cx(Math.max(a.x, p.x)), y0 = cy(Math.min(a.y, p.y)), y1 = cy(Math.max(a.y, p.y));
+  if (d.qi < 0) {
+    if (ED.fallback) { ED.quads = []; ED.fallback = false; }
+    d.qi = ED.quads.push({ pts: [], on: true, rot: 0 }) - 1; ED.sel = d.qi;
+  }
+  ED.quads[d.qi].pts = [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
+  drawEditor();
+}
+['pointerup', 'pointercancel'].forEach(t => edc.addEventListener(t, () => {
+  const d = ED.drag; ED.drag = null;
+  if (!d || !d.from || d.qi < 0) return;
+  const [a, , c] = ED.quads[d.qi].pts;
+  if (Math.min(c.x - a.x, c.y - a.y) * ED.scale < 20) { ED.quads.splice(d.qi, 1); ED.sel = 0; drawEditor(); } // 太小視為誤觸
+}));
 $('#edAdd').onclick = () => {
   const w = ED.canvas.width, h = ED.canvas.height, x0 = w * 0.25, x1 = w * 0.75, y0 = h * 0.3, y1 = h * 0.7;
   ED.quads.push({ pts: [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }], on: true, rot: 0 });
@@ -550,3 +570,19 @@ $('#share').onclick = shareAll;
 if (!(navigator.canShare)) $('#share').hidden = true;
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 renderPages();
+
+/* ========== 接收 Android「分享」進來的照片 ========== */
+async function takeShared() {
+  if (!('caches' in window)) return;
+  const box = await caches.open('share-inbox');
+  const keys = (await box.keys()).sort((a, b) => a.url.localeCompare(b.url));
+  const files = [];
+  for (const k of keys) {
+    const r = await box.match(k);
+    if (r) files.push(new File([await r.blob()], decodeURIComponent(r.headers.get('X-Name') || 'shared.jpg'), { type: r.headers.get('Content-Type') || 'image/jpeg' }));
+    await box.delete(k);
+  }
+  if (location.search.includes('shared=')) history.replaceState(null, '', location.pathname);
+  if (files.length) await processFiles(files);
+}
+takeShared().catch(e => console.warn('讀取分享照片失敗', e));
