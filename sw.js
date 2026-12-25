@@ -1,4 +1,4 @@
-const CACHE='idpack-v9';
+const CACHE='idpack-v11';
 const SHELL=['./','index.html','app.js','style.css','manifest.webmanifest','icons/icon-192.png','icons/icon-512.png'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting()));});
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k.startsWith('idpack-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});
@@ -18,6 +18,14 @@ self.addEventListener('fetch',e=>{
     return;
   }
   if(req.method!=='GET')return;
+  // 模型與推論引擎很大且不常變：快取優先。更換這些檔案時要改 assets-v1 名稱
+  if(/\/(vendor|models)\//.test(req.url)){
+    e.respondWith(caches.open('assets-v1').then(async c=>{
+      const hit=await c.match(req);if(hit)return hit;
+      const res=await fetch(req);if(res.ok)c.put(req,res.clone());return res;
+    }));
+    return;
+  }
   e.respondWith(caches.match(req,{ignoreSearch:req.mode==='navigate'}).then(hit=>{
     const net=fetch(req).then(res=>{
       if(res&&(res.ok||res.type==='opaque')){const cp=res.clone();caches.open(CACHE).then(c=>c.put(req,cp));}

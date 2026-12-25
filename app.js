@@ -64,6 +64,7 @@ const cvReady = (async () => {
   throw new Error('opencv unavailable');
 })();
 cvReady.catch(() => {});
+setTimeout(() => loadModel().catch(e => console.warn('模型預載失敗', e)), 0);
 
 /* ========== 工具 ========== */
 const tick = () => new Promise(r => setTimeout(r, 20));
@@ -175,69 +176,40 @@ function detectQuads(canvas) {
   res = res.slice(0, 12).sort((a, b) => (Math.abs(a.c.y - b.c.y) > longSide * 0.12 ? a.c.y - b.c.y : a.c.x - b.c.x));
   return res.map(r => r.pts.map(p => ({ x: p.x / s, y: p.y / s })));
 }
-function grabQuad(canvas, margin = 0.02) {
-  const s = Math.min(1, 360 / Math.max(canvas.width, canvas.height));
-  const sm = document.createElement('canvas');
-  sm.width = Math.round(canvas.width * s); sm.height = Math.round(canvas.height * s);
-  sm.getContext('2d').drawImage(canvas, 0, 0, sm.width, sm.height);
-  const W = sm.width, H = sm.height, T = [], mk = m => (T.push(m), m);
-  try {
-    const rgba = mk(CV.imread(sm)), rgb = mk(new CV.Mat()); CV.cvtColor(rgba, rgb, CV.COLOR_RGBA2RGB);
-    const mask = mk(new CV.Mat(H, W, CV.CV_8UC1)), bx = Math.max(3, Math.round(W * margin)), by = Math.max(3, Math.round(H * margin));
-    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++)
-      mask.data[y * W + x] = (x < bx || y < by || x >= W - bx || y >= H - by) ? 2 : 3; // 外圈：可能背景，其餘：可能前景
-    const bg = mk(new CV.Mat()), fg = mk(new CV.Mat()), rc = new CV.Rect(0, 0, 1, 1);
-    let prev = null;
-    for (let it = 0; it < 3; it++) { // 前景幾乎不再變動就提早結束
-      CV.grabCut(rgb, mask, rc, bg, fg, 1, it ? CV.GC_EVAL : CV.GC_INIT_WITH_MASK);
-      if (prev) {
-        let n = 0;
-        for (let i = 0; i < mask.data.length; i++) n += (mask.data[i] & 1) ^ prev[i];
-        if (n < mask.data.length * 0.001) break;
-      }
-      prev = new Uint8Array(mask.data.length);
-      for (let i = 0; i < mask.data.length; i++) prev[i] = mask.data[i] & 1;
-    }
-    for (let i = 0; i < W * H; i++) mask.data[i] = (mask.data[i] & 1) ? 255 : 0;
-    const share0 = W * H;
-    for (const f of [0.05, 0.13]) { // 先小核心；手指太粗導致形狀不方正時再加大
-      const k = Math.max(3, Math.round(Math.min(W, H) * f)) | 1, m2 = mk(new CV.Mat());
-      CV.morphologyEx(mask, m2, CV.MORPH_OPEN, mk(CV.getStructuringElement(CV.MORPH_ELLIPSE, new CV.Size(k, k))));
-      const cs = mk(new CV.MatVector());
-      CV.findContours(m2, cs, mk(new CV.Mat()), CV.RETR_EXTERNAL, CV.CHAIN_APPROX_NONE);
-      let best = null, area = 0;
-      for (let i = 0; i < cs.size(); i++) { const c = mk(cs.get(i)), a = CV.contourArea(c); if (a > area) { area = a; best = c; } }
-      if (!best || area < share0 * 0.15 || area > share0 * 0.95) continue;
-      const cp = []; for (let i = 0; i < best.rows; i++) cp.push({ x: best.data32S[i * 2], y: best.data32S[i * 2 + 1] });
-      const box = orderPts(CV.RotatedRect.points(CV.minAreaRect(best)).map(p => ({ x: p.x, y: p.y })));
-      const rough = orderPts(box.map(b => cp.reduce((m, p) => dist(p, b) < dist(m, b) ? p : m)));
-      const pts = fitSides(rough, cp, mk);
-      const solid = area / polyArea(pts);
-      if (solid < 0.88 || solid > 1.12) continue;
-      // 兩個以上的角落在照片角落上 = 把背景併進來了
-      if (pts.filter(p => (p.x < W * 0.015 || p.x > W * 0.985) && (p.y < H * 0.015 || p.y > H * 0.985)).length >= 2) continue;
-      return { pts: pts.map(p => ({ x: clamp(p.x, 0, W) / s, y: clamp(p.y, 0, H) / s })), share: area / share0 };
-    }
-    return null;
-  } finally { T.forEach(m => { try { m.delete(); } catch (e) {} }); }
+/* ========== DocAligner 四角模型 (Apache-2.0, DocsaidLab) ========== */
+let modelPromise = null;
+function loadModel() {
+  return modelPromise || (modelPromise = (async () => {
+    await loadScript('./vendor/ort.wasm.min.js');
+    ort.env.wasm.wasmPaths = new URL('./vendor/', location.href).href;
+    ort.env.wasm.numThreads = 1; // GitHub Pages 無法啟用多執行緒
+    return ort.InferenceSession.create('./models/docaligner.onnx', { executionProviders: ['wasm'] });
+  })().catch(e => { modelPromise = null; throw e; }));
 }
-function fitSides(q, cp, mk) { // 每一邊用輪廓點做穩健直線擬合，交點即四角（忽略手指、圓角）
-  const lines = q.map((a, i) => {
-    const b = q[(i + 1) % 4], L = dist(a, b) || 1, dx = (b.x - a.x) / L, dy = (b.y - a.y) / L;
-    const near = cp.filter(p => { const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / L, d = Math.abs((p.x - a.x) * dy - (p.y - a.y) * dx); return t > 0.08 && t < 0.92 && d < L * 0.07; });
-    if (near.length < 12) return { x: a.x, y: a.y, dx, dy };
-    const m = mk(CV.matFromArray(near.length, 1, CV.CV_32SC2, near.flatMap(p => [p.x, p.y]))), l = mk(new CV.Mat());
-    CV.fitLine(m, l, CV.DIST_HUBER, 0, 0.01, 0.01);
-    return { dx: l.data32F[0], dy: l.data32F[1], x: l.data32F[2], y: l.data32F[3] };
-  });
-  return q.map((p, i) => {
-    const u = lines[(i + 3) % 4], v = lines[i], den = u.dx * v.dy - u.dy * v.dx;
-    if (Math.abs(den) < 0.2) return p;
-    const t = ((v.x - u.x) * v.dy - (v.y - u.y) * v.dx) / den, c = { x: u.x + t * u.dx, y: u.y + t * u.dy };
-    return dist(c, p) < dist(q[0], q[2]) * 0.12 ? c : p;
-  });
+async function modelQuad(canvas) {
+  const session = await loadModel(), N = 256;
+  const W = canvas.width, H = canvas.height, pad = Math.round(Math.max(W, H) * 0.1); // 補邊，貼邊的角才找得到
+  const c = document.createElement('canvas'); c.width = c.height = N;
+  const x = c.getContext('2d', { willReadFrequently: true });
+  const sx = N / (W + 2 * pad), sy = N / (H + 2 * pad);
+  x.fillStyle = '#000'; x.fillRect(0, 0, N, N);
+  x.imageSmoothingQuality = 'high'; x.drawImage(canvas, pad * sx, pad * sy, W * sx, H * sy);
+  const px = x.getImageData(0, 0, N, N).data, input = new Float32Array(3 * N * N);
+  for (let i = 0; i < N * N; i++) for (let k = 0; k < 3; k++) input[k * N * N + i] = px[i * 4 + 2 - k] / 255; // BGR
+  const out = await session.run({ [session.inputNames[0]]: new ort.Tensor('float32', input, [1, 3, N, N]) });
+  const hm = out[session.outputNames[0]], [, n, h, w] = hm.dims, d = hm.data, pts = [];
+  for (let k = 0; k < n; k++) {
+    const off = k * w * h; let max = 0;
+    for (let i = 0; i < w * h; i++) max = Math.max(max, d[off + i]);
+    if (max < 0.3) return null;
+    const th = Math.max(0.3, max * 0.5); let sum = 0, mx = 0, my = 0;
+    for (let i = 0; i < w * h; i++) { const v = d[off + i]; if (v > th) { sum += v; mx += v * (i % w + 0.5); my += v * (Math.floor(i / w) + 0.5); } }
+    if (!sum) return null;
+    pts.push({ x: clamp(mx / sum / w * (W + 2 * pad) - pad, 0, W), y: clamp(my / sum / h * (H + 2 * pad) - pad, 0, H) });
+  }
+  const q = orderPts(pts);
+  return squarish(q) && polyArea(q) > W * H * 0.03 ? q : null;
 }
-// 照片中只有一件主體時以主體分割為準；偵測到多件則沿用邊緣偵測
 function squarish(q) { // 四個內角都在 55~125 度才像證件
   return q.every((p, i) => {
     const a = q[(i + 3) % 4], b = q[(i + 1) % 4];
@@ -245,16 +217,17 @@ function squarish(q) { // 四個內角都在 55~125 度才像證件
     return Math.abs(cos) < 0.57;
   });
 }
-function findQuads(canvas) {
-  if (CV.setRNGSeed) CV.setRNGSeed(1); // 讓同一張照片每次結果一致
+// 邊緣偵測找到多件就直接用（不跑模型）；否則以模型為準
+async function findQuads(canvas) {
   const list = detectQuads(canvas).filter(squarish);
   if (list.length >= 2) return list;
-  try {
-    const g = grabQuad(canvas) || grabQuad(canvas, 0.12);
-    // 比邊緣偵測的框大很多，代表把背景紙張或多份文件併在一起了，不採用
-    if (g && !(list.length && polyArea(g.pts) > polyArea(list[0]) * 3)) return [g.pts];
-  } catch (e) { console.warn(e); }
-  return list;
+  let m = null;
+  try { m = await modelQuad(canvas); } catch (e) { console.warn('模型偵測失敗，改用邊緣偵測', e); }
+  if (!m) return list;
+  const mid = q => ({ x: q.reduce((a, p) => a + p.x, 0) / 4, y: q.reduce((a, p) => a + p.y, 0) / 4 });
+  // 兩個框完全分開 = 照片裡是兩份文件，都保留
+  if (list.length && !inPoly(mid(list[0]), m) && !inPoly(mid(m), list[0])) return [m, list[0]];
+  return [m];
 }
 function fallbackQuad(c) {
   const mx = c.width * 0.02, my = c.height * 0.02;
@@ -298,7 +271,7 @@ async function processFiles(files) {
     try {
       const canvas = await fileToCanvas(files[i]);
       const img = { id: S.nextId++, name: files[i].name, file: files[i], quads: [], fallback: false };
-      let list = findQuads(canvas);
+      let list = await findQuads(canvas);
       if (!list.length) { list = [fallbackQuad(canvas)]; img.fallback = true; }
       img.quads = list.map(p => ({ pts: p, on: true, rot: 0, crop: null }));
       buildCrops(img, canvas);
@@ -619,8 +592,8 @@ $('#edFull').onclick = () => {
   ED.quads = [{ pts: fullQuad(ED.canvas), on: true, rot: 0, type: 'card' }]; ED.sel = 0; drawEditor();
 };
 $('#edDel').onclick = () => { if (ED.quads[ED.sel]) { ED.quads.splice(ED.sel, 1); ED.sel = 0; drawEditor(); } };
-$('#edAuto').onclick = () => {
-  let l = findQuads(ED.canvas); if (!l.length) l = [fallbackQuad(ED.canvas)];
+$('#edAuto').onclick = async () => {
+  const cv0 = ED.canvas; let l = await findQuads(cv0); if (ED.canvas !== cv0) return; ED.fallback = !l.length; if (!l.length) l = [fallbackQuad(ED.canvas)];
   ED.quads = l.map(p => ({ pts: p, on: true, rot: 0 })); ED.sel = 0; drawEditor();
 };
 $('#edCancel').onclick = () => { $('#editor').hidden = true; ED.canvas = null; };
