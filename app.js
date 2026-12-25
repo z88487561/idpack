@@ -186,7 +186,14 @@ function grabQuad(canvas, margin = 0.02) {
     const mask = mk(new CV.Mat(H, W, CV.CV_8UC1)), bx = Math.max(3, Math.round(W * margin)), by = Math.max(3, Math.round(H * margin));
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++)
       mask.data[y * W + x] = (x < bx || y < by || x >= W - bx || y >= H - by) ? 2 : 3; // 外圈：可能背景，其餘：可能前景
-    CV.grabCut(rgb, mask, new CV.Rect(0, 0, 1, 1), mk(new CV.Mat()), mk(new CV.Mat()), 5, CV.GC_INIT_WITH_MASK);
+    const bg = mk(new CV.Mat()), fg = mk(new CV.Mat()), rc = new CV.Rect(0, 0, 1, 1);
+    let prev = null;
+    for (let it = 0; it < 5; it++) { // 前景幾乎不再變動就提早結束
+      CV.grabCut(rgb, mask, rc, bg, fg, 1, it ? CV.GC_EVAL : CV.GC_INIT_WITH_MASK);
+      const cur = mask.data.map(v => v & 1);
+      if (prev) { let n = 0; for (let i = 0; i < cur.length; i++) n += cur[i] ^ prev[i]; if (n < cur.length * 0.001) break; }
+      prev = cur;
+    }
     for (let i = 0; i < W * H; i++) mask.data[i] = (mask.data[i] & 1) ? 255 : 0;
     const share0 = W * H;
     for (const f of [0.05, 0.13]) { // 先小核心；手指太粗導致形狀不方正時再加大
