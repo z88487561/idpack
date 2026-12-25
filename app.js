@@ -176,7 +176,7 @@ function detectQuads(canvas) {
   return res.map(r => r.pts.map(p => ({ x: p.x / s, y: p.y / s })));
 }
 function grabQuad(canvas, margin = 0.02) {
-  const s = Math.min(1, 480 / Math.max(canvas.width, canvas.height));
+  const s = Math.min(1, 360 / Math.max(canvas.width, canvas.height));
   const sm = document.createElement('canvas');
   sm.width = Math.round(canvas.width * s); sm.height = Math.round(canvas.height * s);
   sm.getContext('2d').drawImage(canvas, 0, 0, sm.width, sm.height);
@@ -188,11 +188,15 @@ function grabQuad(canvas, margin = 0.02) {
       mask.data[y * W + x] = (x < bx || y < by || x >= W - bx || y >= H - by) ? 2 : 3; // 外圈：可能背景，其餘：可能前景
     const bg = mk(new CV.Mat()), fg = mk(new CV.Mat()), rc = new CV.Rect(0, 0, 1, 1);
     let prev = null;
-    for (let it = 0; it < 5; it++) { // 前景幾乎不再變動就提早結束
+    for (let it = 0; it < 3; it++) { // 前景幾乎不再變動就提早結束
       CV.grabCut(rgb, mask, rc, bg, fg, 1, it ? CV.GC_EVAL : CV.GC_INIT_WITH_MASK);
-      const cur = mask.data.map(v => v & 1);
-      if (prev) { let n = 0; for (let i = 0; i < cur.length; i++) n += cur[i] ^ prev[i]; if (n < cur.length * 0.001) break; }
-      prev = cur;
+      if (prev) {
+        let n = 0;
+        for (let i = 0; i < mask.data.length; i++) n += (mask.data[i] & 1) ^ prev[i];
+        if (n < mask.data.length * 0.001) break;
+      }
+      prev = new Uint8Array(mask.data.length);
+      for (let i = 0; i < mask.data.length; i++) prev[i] = mask.data[i] & 1;
     }
     for (let i = 0; i < W * H; i++) mask.data[i] = (mask.data[i] & 1) ? 255 : 0;
     const share0 = W * H;
